@@ -174,6 +174,10 @@ def parser() -> argparse.ArgumentParser:
     )
     raw_evidence.add_argument("files", nargs="+", type=Path)
     raw_evidence.add_argument(
+        "--accession",
+        help="ProteomeXchange accession for all input files, for example PXD064499",
+    )
+    raw_evidence.add_argument(
         "-o",
         "--output",
         required=True,
@@ -454,6 +458,7 @@ def _raw_evidence(arguments: argparse.Namespace) -> int:
         tmt_reporter=arguments.tmt_reporter_evidence,
         tmt_profile=arguments.tmt_profile_reporter_evidence,
         resolution=arguments.resolution,
+        accession=arguments.accession,
         continue_on_error=arguments.continue_on_error,
     )
     write_output(payload, arguments.output, arguments.format)

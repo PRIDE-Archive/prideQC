@@ -36,6 +36,7 @@ streaming annotations as `analyze`, but preserves the evidence status of every v
 
 ```bash
 prideqc raw-evidence /data/run01.raw /data/run02.raw \\
+  --accession PXD064499 \\
   --output raw-evidence.json
 ```
 
@@ -46,6 +47,13 @@ default. The output joins on the exact input basename and includes:
 - high-resolution or low-resolution fragment evidence when the estimator can classify it;
 - instrument, analyzer, ionization, FAIMS, and source metadata;
 - per-channel TMT reporter evidence from runtime pyOpenMS channel catalogs.
+
+When `--accession` is supplied, each JSON record also contains the bounded SDRF-agent packet
+fields `accession`, `qc_packet_version`, `qc_packet_hash`, `qc_evidence_flags`,
+`evidence_profile`, `discovery_tier`, and `qc_primary_evidence`. The JSON wrapper stores these
+records under `files`. JSONL output emits one packet record per line. The packet is corroborating
+raw-file evidence only. It does not assert kit identity, channel occupancy, sample mapping, or
+SDRF labels.
 
 TMT reporter matches remain exploratory evidence. They do not assert kit identity, channel
 occupancy, sample mapping, or SDRF labels. Use `--format jsonl` for streaming records,
