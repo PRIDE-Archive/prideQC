@@ -28,6 +28,30 @@ Compute QC metrics and evidence from local or PRIDE-hosted mass-spectrometry fil
 - `--ptm-study-evidence PATH`
 - `--project-accession PXD...`
 
+## `prideqc raw-evidence`
+
+Export compact per-file evidence for downstream SDRF annotation without writing mzQC,
+summary artifacts, or modifying an SDRF. The command uses the same pyOpenMS reader and
+streaming annotations as `analyze`, but preserves the evidence status of every value.
+
+```bash
+prideqc raw-evidence /data/run01.raw /data/run02.raw \\
+  --output raw-evidence.json
+```
+
+Centroid TMT reporter evidence and the OpenMS resolution-regime estimator are enabled by
+default. The output joins on the exact input basename and includes:
+
+- recorded or scan-derived acquisition method, with support, status, and conflicts;
+- high-resolution or low-resolution fragment evidence when the estimator can classify it;
+- instrument, analyzer, ionization, FAIMS, and source metadata;
+- per-channel TMT reporter evidence from runtime pyOpenMS channel catalogs.
+
+TMT reporter matches remain exploratory evidence. They do not assert kit identity, channel
+occupancy, sample mapping, or SDRF labels. Use `--format jsonl` for streaming records,
+`--format tsv` for a compact table, `--tmt-profile-reporter-evidence` for the separate
+profile-spectrum screen, and `--continue-on-error` to preserve per-file failures.
+
 ## `prideqc refine-sdrf-qc`
 
 Build accession/study-level refinement outputs from previously generated `*.summary.json` artifacts.
