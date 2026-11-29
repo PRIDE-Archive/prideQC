@@ -52,8 +52,15 @@ class RawEvidenceTests(unittest.TestCase):
             elapsed_seconds=0.1,
         )
 
-        payload = compact_result(result)
+        payload = compact_result(result, accession="PXD123456")
         self.assertEqual(payload["input"]["basename"], "run01.raw")
+        self.assertEqual(payload["accession"], "PXD123456")
+        self.assertEqual(payload["qc_packet_version"], "prideqc-raw-evidence-v1")
+        self.assertIn("acquisition_method_raw_evidence", payload["qc_evidence_flags"])
+        self.assertEqual(payload["evidence_profile"], "raw_spectrum_measurements")
+        self.assertEqual(payload["discovery_tier"], "raw_file")
+        self.assertEqual(payload["qc_primary_evidence"][0]["file"], "run01.raw")
+        self.assertEqual(len(payload["qc_packet_hash"]), 64)
         self.assertEqual(payload["acquisition"]["status"], "inferred")
         self.assertEqual(payload["acquisition"]["sdrf_value"], "NT=Data-independent acquisition;AC=PRIDE:0000450")
         self.assertEqual(payload["resolution"], {

@@ -8,7 +8,9 @@ caller can join them to exact deposited data-file names and adjudicate them sepa
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
@@ -20,6 +22,9 @@ from prideqc.pipeline import Analyzer
 from prideqc.readers import PyOpenMSReader, vendor_format
 from prideqc.tmt import TMTReporterCollector
 from prideqc.tmt_profile import TMTProfileReporterCollector
+
+_ACCESSION_RE = re.compile(r"\bPXD\d{6}\b", re.IGNORECASE)
+
 
 _TARGET_FIELDS = (
     "acquisition_method",
@@ -97,9 +102,61 @@ def _acquisition_summary(result: AnalysisResult) -> dict[str, Any]:
     }
 
 
-def compact_result(result: AnalysisResult) -> dict[str, Any]:
+def _accession_for(path: Path, accession: str | None) -> str | None:
+    if accession:
+        return accession.strip().upper()
+    match = _ACCESSION_RE.search(str(path))
+    return match.group(0).upper() if match else None
+
+
+def _packet_hash(packet: dict[str, Any]) -> str:
+    copy = dict(packet)
+    copy.pop("qc_packet_hash", None)
+    encoded = json.dumps(copy, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _packet_fields(record: dict[str, Any], accession: str | None) -> dict[str, Any]:
+    flags: list[str] = []
+    acquisition = record["acquisition"]
+    if acquisition["value"] and acquisition["status"] in {"observed", "inferred"}:
+        flags.append("acquisition_method_raw_evidence")
+    resolution = record["resolution"]
+    if resolution["regime"] and resolution["status"] == "inferred":
+        flags.append("resolution_regime_raw_evidence")
+    if "tmt_reporter_evidence" in record["evidence"]:
+        flags.append("tmt_reporter_raw_evidence")
+    primary = {
+        "source": "prideqc_raw_evidence",
+        "file": record["input"]["basename"],
+        "text": json.dumps(
+            {
+                "acquisition": acquisition,
+                "resolution": resolution,
+                "metadata": record["metadata"],
+                "tmt": record["evidence"].get("tmt_reporter_evidence"),
+                "tmt_profile": record["evidence"].get("tmt_profile_reporter_evidence"),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ),
+        "flags": flags,
+    }
+    packet = {
+        "accession": accession,
+        "qc_packet_version": "prideqc-raw-evidence-v1",
+        "qc_evidence_flags": flags,
+        "evidence_profile": "raw_spectrum_measurements",
+        "discovery_tier": "raw_file",
+        "qc_primary_evidence": [primary],
+    }
+    packet["qc_packet_hash"] = _packet_hash(packet)
+    return packet
+
+
+def compact_result(result: AnalysisResult, *, accession: str | None = None) -> dict[str, Any]:
     """Return the stable, row-joinable evidence contract for one input file."""
-    return {
+    record = {
         "schema_version": 1,
         "input": {
             "path": str(result.input_path),
@@ -123,6 +180,8 @@ def compact_result(result: AnalysisResult) -> dict[str, Any]:
         "metrics": [{"key": metric.key, "value": json_safe(metric.value)} for metric in result.metrics],
         "warnings": list(result.warnings),
     }
+    record.update(_packet_fields(record, _accession_for(result.input_path, accession)))
+    return record
 
 
 def _analyze_one(
@@ -131,6 +190,7 @@ def _analyze_one(
     tmt_reporter: bool,
     tmt_profile: bool,
     resolution: bool,
+    accession: str | None,
 ) -> dict[str, Any]:
     reader = PyOpenMSReader(estimate_peak_type=resolution)
     if not path.name.casefold().endswith((".mzml", ".mzml.gz")) and not reader.supports_direct(path):
@@ -151,7 +211,7 @@ def _analyze_one(
 
         mass_error = NativeOpenMSMassErrorCollector.create_if_available() or RepeatSpectrumMassErrorCollector()
         collectors.append(mass_error)
-    return compact_result(Analyzer(reader=reader).analyze(path, collectors=collectors))
+    return compact_result(Analyzer(reader=reader).analyze(path, collectors=collectors), accession=accession)
 
 
 def collect(
@@ -160,6 +220,7 @@ def collect(
     tmt_reporter: bool = True,
     tmt_profile: bool = False,
     resolution: bool = True,
+    accession: str | None = None,
     continue_on_error: bool = False,
 ) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
@@ -172,6 +233,7 @@ def collect(
                     tmt_reporter=tmt_reporter,
                     tmt_profile=tmt_profile,
                     resolution=resolution,
+                    accession=accession,
                 )
             )
         except Exception as exc:
