@@ -168,6 +168,42 @@ def parser() -> argparse.ArgumentParser:
         help="Executable name or path (no shell command)",
     )
     analyze.add_argument("--conversion-timeout", type=float, default=3600)
+    raw_evidence = commands.add_parser(
+        "raw-evidence",
+        help="Export compact RAW-derived acquisition, resolution, and TMT evidence",
+    )
+    raw_evidence.add_argument("files", nargs="+", type=Path)
+    raw_evidence.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        type=Path,
+        help="JSON, JSONL, or TSV evidence output",
+    )
+    raw_evidence.add_argument("--format", choices=["json", "jsonl", "tsv"], default="json")
+    raw_evidence.add_argument(
+        "--tmt-profile-reporter-evidence",
+        action="store_true",
+        help="Also screen explicitly profile MS2/MS3 spectra for exploratory TMT evidence",
+    )
+    raw_evidence.add_argument(
+        "--no-tmt-reporter-evidence",
+        dest="tmt_reporter_evidence",
+        action="store_false",
+        help="Disable the default centroid TMT reporter-ion screen",
+    )
+    raw_evidence.add_argument(
+        "--no-resolution-evidence",
+        dest="resolution",
+        action="store_false",
+        help="Skip the OpenMS mass-error resolution-regime estimator",
+    )
+    raw_evidence.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Record per-file failures and continue processing remaining inputs",
+    )
+    raw_evidence.set_defaults(tmt_reporter_evidence=True, resolution=True)
     validate = commands.add_parser(
         "check-sdrf",
         aliases=["validate-sdrf"],
@@ -410,6 +446,23 @@ def _analyze(arguments: argparse.Namespace) -> int:
     return 0 if manifest["success"] else 1
 
 
+def _raw_evidence(arguments: argparse.Namespace) -> int:
+    from prideqc.raw_evidence import collect, write_output
+
+    payload = collect(
+        arguments.files,
+        tmt_reporter=arguments.tmt_reporter_evidence,
+        tmt_profile=arguments.tmt_profile_reporter_evidence,
+        resolution=arguments.resolution,
+        continue_on_error=arguments.continue_on_error,
+    )
+    write_output(payload, arguments.output, arguments.format)
+    print(f"Exported RAW evidence for {len(payload['files'])} files: {arguments.output}")
+    for error in payload["errors"]:
+        print(f"{error['input']}: {error['error']}", file=sys.stderr)
+    return 0 if payload["success"] else 1
+
+
 def _refine_sdrf_qc(arguments: argparse.Namespace) -> int:
     from prideqc.pipeline import Workflow, WorkflowOptions
 
@@ -560,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Downloaded {len(paths)} files to {arguments.output_dir}.")
             return 0
+        if arguments.command == "raw-evidence":
+            return _raw_evidence(arguments)
         return _analyze(arguments)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"prideqc: {exc}", file=sys.stderr)
