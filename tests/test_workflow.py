@@ -26,7 +26,7 @@ from prideqc.mass_error import (
     RepeatSpectrumMassErrorCollector,
 )
 from prideqc.metrics import RunSummary
-from prideqc.models import Annotation, EvidenceKind, Metric, RunMetadata
+from prideqc.models import Annotation, EvidenceKind, Metric, Precursor, RunMetadata, Spectrum
 from prideqc.mzqc import MzQCWriter, definition
 from prideqc.pipeline import Analyzer, FileOutcome, Workflow, WorkflowOptions, _AnalysisSink
 from prideqc.readers import read_header
@@ -614,6 +614,47 @@ class AnnotationTests(unittest.TestCase):
         result = analyze(spectra)
         evidence = next(a for a in result.annotations if a.field == "acquisition_method")
         self.assertIsNone(evidence.value)
+
+    def test_repeated_complete_narrow_windows_are_inferred_dia(self):
+        targets = [400.0 + 5.0 * i for i in range(20)]
+        spectra = []
+        rt = 0
+        for _ in range(10):
+            spectra.append(spectrum(rt, [1], 1))
+            rt += 1
+            for target in targets:
+                precursor = Precursor(
+                    target,
+                    charge=2,
+                    intensity=100.0,
+                    isolation_width=4.0,
+                    isolation_lower_offset=2.0,
+                    isolation_upper_offset=2.0,
+                )
+                spectra.append(
+                    Spectrum(
+                        2,
+                        rt,
+                        np.array([100.0]),
+                        np.array([1.0]),
+                        (precursor,),
+                        "positive",
+                        "centroid",
+                    )
+                )
+                rt += 1
+
+        result = analyze(spectra, name="narrow-dia.mzML")
+        evidence = next(a for a in result.annotations if a.field == "acquisition_method")
+        details = next(
+            a for a in result.annotations if a.field == "acquisition_method_evidence"
+        )
+        self.assertEqual(evidence.value, "Data-independent acquisition")
+        self.assertEqual(evidence.support, 200)
+        self.assertEqual(evidence.total, 200)
+        self.assertIn("PRIDE:0000450", evidence.sdrf_value)
+        self.assertEqual(details.value["distinct_complete_isolation_windows"], 20)
+        self.assertEqual(details.value["isolation_window_widths_th"], [4.0, 4.0])
 
     def test_narrow_dynamic_many_target_run_is_inferred_dda(self):
         spectra = []

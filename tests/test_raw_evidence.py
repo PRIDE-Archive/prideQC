@@ -35,6 +35,16 @@ class RawEvidenceTests(unittest.TestCase):
                     sdrf_value="NT=Data-independent acquisition;AC=PRIDE:0000450",
                 ),
                 Annotation(
+                    "acquisition_method_evidence",
+                    {
+                        "distinct_complete_isolation_windows": 20,
+                        "isolation_window_widths_th": [4.0, 4.0],
+                        "classifier": "acquisition heuristic v3",
+                    },
+                    EvidenceKind.INFERRED,
+                    "test classifier",
+                ),
+                Annotation(
                     "estimated_fragment_mass_error_ppm",
                     {"resolution_regime": "high-resolution", "suggested_tolerance": 5.0},
                     EvidenceKind.INFERRED,
@@ -63,6 +73,11 @@ class RawEvidenceTests(unittest.TestCase):
         self.assertEqual(len(payload["qc_packet_hash"]), 64)
         self.assertEqual(payload["acquisition"]["status"], "inferred")
         self.assertEqual(payload["acquisition"]["sdrf_value"], "NT=Data-independent acquisition;AC=PRIDE:0000450")
+        self.assertEqual(
+            payload["acquisition"]["evidence"]["distinct_complete_isolation_windows"],
+            20,
+        )
+        self.assertIn("distinct_complete_isolation_windows", payload["qc_primary_evidence"][0]["text"])
         self.assertEqual(payload["resolution"], {
             "regime": "high-resolution",
             "status": "inferred",

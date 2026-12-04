@@ -91,6 +91,7 @@ def _resolution_summary(result: AnalysisResult) -> dict[str, Any]:
 
 def _acquisition_summary(result: AnalysisResult) -> dict[str, Any]:
     annotation = _first_annotation(result, "acquisition_method")
+    evidence = _first_annotation(result, "acquisition_method_evidence")
     conflict = _first_annotation(result, "acquisition_method_conflict")
     return {
         "value": json_safe(annotation.value) if annotation else None,
@@ -98,6 +99,7 @@ def _acquisition_summary(result: AnalysisResult) -> dict[str, Any]:
         "sdrf_value": annotation.sdrf_value if annotation else None,
         "support": annotation.support if annotation else None,
         "total": annotation.total if annotation else None,
+        "evidence": json_safe(evidence.value) if evidence else None,
         "conflict": json_safe(conflict.value) if conflict else None,
     }
 

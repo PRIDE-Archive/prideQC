@@ -168,15 +168,18 @@ class TechnicalAnnotator:
         total = summary.count if summary else 0
         label, accession, support, support_total = None, None, 0, total
         method = (
-            "acquisition heuristic v2: >=100 MS2, >=90% width coverage; fixed-cycle DIA "
+            "acquisition heuristic v3: >=100 MS2, >=90% width coverage; complete-window "
+            "narrow DIA requires >=20 repeated isolation windows with widths >3 and <15 Th; fixed-cycle DIA "
             "requires >=20 cycles, >=8 MS2/cycle, >=90% cycle/set/order consensus, target-grid "
             "agreement, and median width >=5 Th; narrow DDA requires >=500 unique targets"
         )
         detail = (
             "High-specificity inference only. Wide-window consensus supports DIA. Stable repeated "
-            "MS1-delimited cycles with non-narrow isolation also support DIA. Narrow isolation is "
-            "called DDA only when many distinct precursor targets are observed; small fixed-target "
-            "narrow runs abstain because PRM and narrow-window DIA are ambiguous. Width unit is Th (m/z)."
+            "MS1-delimited cycles with non-narrow isolation also support DIA. Complete, repeated "
+            "narrow isolation geometry with at least 20 distinct windows supports narrow-window DIA. "
+            "Narrow isolation is called DDA only when many distinct precursor targets are observed; "
+            "small fixed-target narrow runs abstain because PRM and narrow-window DIA are ambiguous. "
+            "Width unit is Th (m/z)."
         )
 
         if summary is not None and widths.size >= 100 and total and widths.size / total >= 0.9:
@@ -198,6 +201,20 @@ class TechnicalAnnotator:
             rounded_targets = np.round(np.asarray(summary.isolation_precursor_mz), 1)
             unique_targets = int(np.unique(rounded_targets).size) if rounded_targets.size else 0
             target_grid_tolerance = max(1, int(round(cycle_mode * 0.1)))
+            dia_metrics = run.dia_window_metrics()
+            dia_window_count = int(dia_metrics.get("DIAIsolationWindowCount", 0))
+            dia_widths = dia_metrics.get("DIAIsolationWindowWidths", [])
+            dia_min_width = float(dia_widths[0]) if dia_widths else None
+            dia_max_width = float(dia_widths[1]) if dia_widths else None
+            narrow_window_dia = (
+                bool(dia_metrics)
+                and dia_window_count >= 20
+                and dia_min_width is not None
+                and dia_max_width is not None
+                and dia_min_width > 3
+                and dia_max_width < 15
+                and total / dia_window_count >= 5
+            )
 
             stable_cycle = (
                 cycle_count >= 20
@@ -213,6 +230,8 @@ class TechnicalAnnotator:
 
             if wide_fraction >= 0.9:
                 label, accession, support = "Data-independent acquisition", "PRIDE:0000450", wide
+            elif narrow_window_dia:
+                label, accession, support = "Data-independent acquisition", "PRIDE:0000450", widths.size
             elif stable_cycle and median_width >= 5 and order_modal_fraction is not None:
                 label, accession = "Data-independent acquisition", "PRIDE:0000450"
                 modal_cycles = int(round(order_modal_fraction * cycle_count))
@@ -237,12 +256,16 @@ class TechnicalAnnotator:
                     "evidence_source": "MS2 precursor isolation widths and acquisition-cycle structure",
                     "supporting_scans": support,
                     "assessed_ms2_scans": support_total,
+                    "distinct_complete_isolation_windows": dia_window_count,
+                    "isolation_window_widths_th": [dia_min_width, dia_max_width]
+                    if dia_min_width is not None and dia_max_width is not None else None,
                     "classification": "INFERRED_NOT_OBSERVED",
-                    "classifier": "acquisition heuristic v2",
+                    "classifier": "acquisition heuristic v3",
                 },
                 INFERRED, method,
                 "A data-derived run classification; not a recorded instrument acquisition setting. "
-                "PRM, SRM/MRM and narrow DIA are not inferred from narrow-window scans alone.",
+                "Narrow-window DIA requires repeated complete isolation geometry; fixed-target "
+                "PRM-like runs remain unclassified.",
                 support=support, total=support_total,
             ))
         return annotations
