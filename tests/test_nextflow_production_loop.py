@@ -330,6 +330,28 @@ class ProductionLoopTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(sorted(p.name for p in (self.root / "cache").iterdir()), ["done.receipts.json"])
 
+    def test_only_accession_scan_reads_one_project_and_caches_nothing(self):
+        receipt(self.root, "done", "PXD000001", "a.raw", "u1", status="success")
+        receipt(self.root, "done", "PXD000002", "b.raw", "u1", status="success")
+        rows = L.scan_results(self.root, self.root / "cache", {"PXD000002"})
+        self.assertEqual([r["a"] for r in rows], ["PXD000002"])
+        self.assertFalse((self.root / "cache").exists())   # a partial scan never poisons the cache
+        self.assertEqual(len(L.scan_results(self.root, self.root / "cache")), 2)
+
+    def test_stop_after_waiting_for_another_controller(self):
+        busy = self.root / "work/controllers/live"
+        busy.mkdir()
+        (busy / "launch-attempt.txt").write_text("x")
+        stop = self.root / "work/loops/t1/STOP"
+
+        def sleep(seconds):   # the operator stops the loop while it waits; then the controller ends
+            stop.parent.mkdir(parents=True, exist_ok=True)
+            stop.write_text("")
+            (busy / "controller.exitcode").write_text("0\n")
+        runner = self.fake_runner()
+        result = L.Loop(self.args(wait_active_hours=1.0), sleep=sleep, runner=runner).run()
+        self.assertEqual(result, "STOP_FILE")
+        self.assertEqual([p.name for p in (self.root / "work/controllers").iterdir()], ["live"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -191,6 +191,40 @@ class PublishTests(unittest.TestCase):
         self.assertTrue((self.dest / "PXD000001/a.raw.mzQC").is_file())
         self.assertFalse((self.dest / "manifest.json").exists())
 
+    def test_one_publisher_holds_the_lock_from_plan_to_stats(self):
+        import fcntl
+        self._run("prideqc-prod-raw-b001-x", "PXD000001", "a.raw", task=1)
+        held = []
+        real_plan = PUB.plan
+
+        def plan(*args, **kw):   # another publisher must not get the lock while this one plans
+            with (self.dest / "stats/.lock").open("w") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except OSError:
+                    held.append(True)
+            return real_plan(*args, **kw)
+        PUB.plan = plan
+        try:
+            self._publish()
+            self._publish(accessions={"PXD000001"}, project_only=True)
+        finally:
+            PUB.plan = real_plan
+        self.assertEqual(held, [True, True])
+
+    def test_project_only_repairs_damaged_public_files(self):
+        self._run("prideqc-prod-raw-b001-x", "PXD000001", "a.raw", task=1)
+        self._publish()
+        mzqc, obo = self.dest / "PXD000001/a.raw.mzQC", self.dest / "PXD000001/a.raw.obo"
+        good = mzqc.read_bytes(), obo.read_bytes()
+        mzqc.write_bytes(b"x" * len(good[0]))   # same size: the full publish trusts it
+        obo.write_bytes(b"y" * len(good[1]))
+        self.assertEqual(self._publish()["mzqcFilesWritten"], 0)
+        report = self._publish(accessions={"PXD000001"}, project_only=True)
+        self.assertEqual(report["mzqcFilesWritten"], 1)
+        self.assertEqual((mzqc.read_bytes(), obo.read_bytes()), good)
+
     def test_compact_value(self):
         self.assertEqual(PUB.compact_value(3), 3)
         self.assertEqual(PUB.compact_value([1, 2.5]), [1, 2.5])

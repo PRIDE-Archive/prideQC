@@ -159,7 +159,7 @@ def _previous(dest_dir: Path) -> dict:
 
 def publish_project(job: tuple) -> dict:
     """Write (or check, on a dry run) one project. Returns its summary and the stats input."""
-    accession, canonical, failed, dest, dry_run, generated = job
+    accession, canonical, failed, dest, dry_run, generated, verify = job
     target = Path(dest) / accession
     previous = _previous(target)
     if not dry_run:
@@ -185,8 +185,15 @@ def publish_project(job: tuple) -> dict:
         for k in cats:
             cats[k].add(run_cats[k])
         mzqc_path, obo_path = target / f"{name}.mzQC", target / f"{name}.obo"
-        same = previous.get(name) == rec["mzqc_sha256"] and mzqc_path.is_file() \
-            and mzqc_path.stat().st_size == len(data) and obo_path.is_file()
+        if verify:
+            # project-only (a few files): hash what is on disk, so a retry repairs any damage
+            same = mzqc_path.is_file() and _sha(mzqc_path.read_bytes()) == rec["mzqc_sha256"] \
+                and obo_path.is_file() and _sha(obo_path.read_bytes()) == rec["obo_sha256"]
+        else:
+            # full publish (about a million files): trust the previous project.json and the sizes
+            same = previous.get(name) == rec["mzqc_sha256"] and mzqc_path.is_file() \
+                and mzqc_path.stat().st_size == len(data) and obo_path.is_file() \
+                and obo_path.stat().st_size == len(obo)
         if not same and not dry_run:
             _write(obo_path, obo)
             _write(mzqc_path, data)
@@ -236,7 +243,8 @@ def _receipts(roots: list, accessions: set) -> list:
 
 @contextlib.contextmanager
 def _stats_lock(dest: Path):
-    """One writer of stats/ at a time (a full publish and a project-only publish)."""
+    """One publisher at a time (full or project-only), from the receipt scan to the last stats
+    write: a publisher never commits a snapshot that it planned before another one committed."""
     (dest / "stats").mkdir(exist_ok=True)
     with (dest / "stats" / ".lock").open("w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -273,10 +281,17 @@ def publish(roots: list, dest: Path, workers: int = 8, tag_regex: str = DEFAULT_
     if accessions and not project_only and not dry_run:
         raise ValueError("--accession without --project-only would replace the archive-wide manifest.json "
                          "and stats with a subset; use --project-only")
+    # a dry run writes nothing, so it takes no lock
+    with (contextlib.nullcontext() if dry_run else _stats_lock(dest)):
+        return _publish(roots, dest, workers, tag_regex, accessions, dry_run, project_only)
+
+
+def _publish(roots: list, dest: Path, workers: int, tag_regex: str, accessions: set | None,
+             dry_run: bool, project_only: bool) -> dict:
     generated = _now()
     projects, roles, receipts = plan(roots, workers, tag_regex, accessions or set())
     with_qc = sorted(a for a, (canonical, _) in projects.items() if canonical)
-    jobs = [(a, projects[a][0], projects[a][1], str(dest), dry_run, generated) for a in with_qc]
+    jobs = [(a, projects[a][0], projects[a][1], str(dest), dry_run, generated, project_only) for a in with_qc]
     acc = QS.Accumulator()
     summaries, written, nbytes, failed_files = [], 0, 0, 0
     with Pool(workers) as pool:
@@ -304,13 +319,12 @@ def publish(roots: list, dest: Path, workers: int = 8, tag_regex: str = DEFAULT_
                 "tagRegex": tag_regex,
                 "mzqcFilesWritten": written, "bytesWritten": nbytes, "dryRun": dry_run}
     if not dry_run:
-        with _stats_lock(dest):
-            _write(dest / "stats" / "archive-stats.json",
-                   json.dumps(stats_doc, allow_nan=False, separators=(",", ":")).encode())
-            _write(dest / "stats" / "projects.ndjson",
-                   "".join(json.dumps(s, allow_nan=False, separators=(",", ":")) + "\n" for s in summaries).encode())
-            _write(dest / "README.md", README.encode())
-            _write(dest / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+        _write(dest / "stats" / "archive-stats.json",
+               json.dumps(stats_doc, allow_nan=False, separators=(",", ":")).encode())
+        _write(dest / "stats" / "projects.ndjson",
+               "".join(json.dumps(s, allow_nan=False, separators=(",", ":")) + "\n" for s in summaries).encode())
+        _write(dest / "README.md", README.encode())
+        _write(dest / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     return manifest
 
 
@@ -318,22 +332,22 @@ def _publish_projects_only(dest: Path, summaries: list, projects: dict, with_qc:
                            roles: dict, tag_regex: str, generated: str, written: int, nbytes: int,
                            failed_files: int, dry_run: bool) -> dict:
     """Replace the lines of the published projects in stats/projects.ndjson; keep all other lines
-    and the archive-wide files. Returns a report (not written as manifest.json)."""
+    and the archive-wide files. Returns a report (not written as manifest.json).
+    The caller holds the stats lock."""
     if not dry_run:
-        with _stats_lock(dest):
-            target = dest / "stats" / "projects.ndjson"
-            done = {s["projectAccession"] for s in summaries}
-            lines = {}
-            if target.is_file():
-                for line in target.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        row = json.loads(line)
-                        lines[row.get("projectAccession") or row.get("id")] = line
-            for key in done:
-                lines.pop(key, None)
-            for s in summaries:
-                lines[s["projectAccession"]] = json.dumps(s, allow_nan=False, separators=(",", ":"))
-            _write(target, "".join(lines[k] + "\n" for k in sorted(lines)).encode())
+        target = dest / "stats" / "projects.ndjson"
+        done = {s["projectAccession"] for s in summaries}
+        lines = {}
+        if target.is_file():
+            for line in target.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    lines[row.get("projectAccession") or row.get("id")] = line
+        for key in done:
+            lines.pop(key, None)
+        for s in summaries:
+            lines[s["projectAccession"]] = json.dumps(s, allow_nan=False, separators=(",", ":"))
+        _write(target, "".join(lines[k] + "\n" for k in sorted(lines)).encode())
     return {"schemaVersion": SCHEMA_VERSION, "generatedAt": generated, "mode": "project_only",
             "projects": len(summaries), "published": with_qc,
             "runs": sum(s["qcRuns"] for s in summaries), "failedFilesWithoutQc": failed_files,
