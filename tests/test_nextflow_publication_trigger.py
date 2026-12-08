@@ -7,6 +7,8 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,16 +37,37 @@ class Clock:
         return self.t
 
 
-class FakeLoop:
-    """Stands in for production_loop.py: writes loop.jsonl and receipts like a real batch."""
+def write_receipt(root, tag, name, status, unit="u0"):
+    """A receipt like a real batch: success with mzQC + OBO (SHA-256 in the receipt), or a failure."""
+    unit_dir = root / "results" / tag / ACC / "_run_outputs/ready/units" / unit
+    (unit_dir / "qc").mkdir(parents=True)
+    d = {"accession": ACC, "source_member": name, "status": status, "task_id": 1, "unit_id": unit}
+    if status == "success":
+        body = json.dumps({"mzQC": {"version": "1.0.0", "creationDate": "2026-12-08T10:00:00", "runQualities": [
+            {"qualityMetrics": [{"accession": "MS:4000059", "name": "number of MS1 spectra", "value": 10}]}]}}).encode()
+        obo = b"format-version: 1.2\n"
+        (unit_dir / "qc" / f"{name}.mzQC").write_bytes(body)
+        (unit_dir / "qc" / f"{name}.obo").write_bytes(obo)
+        d.update(mzqc_file=f"{name}.mzQC", mzqc_sha256=hashlib.sha256(body).hexdigest(),
+                 obo_file=f"{name}.obo", obo_sha256=hashlib.sha256(obo).hexdigest())
+    else:
+        d.update(failure_stage="analysis", error_type="ReaderError")
+    (unit_dir / "result.json").write_text(json.dumps(d))
 
-    def __init__(self, root, outcome):
-        self.root, self.outcome, self.calls = root, outcome, []
+
+class FakeLoop:
+    """Stands in for production_loop.py (writes loop.jsonl and receipts like a real batch).
+    The publish command runs the real publish_public_qc.py unless publish_rc is set."""
+
+    def __init__(self, root, outcome, publish_rc=None):
+        self.root, self.outcome, self.publish_rc, self.calls = root, outcome, publish_rc, []
 
     def __call__(self, cmd, log):
         self.calls.append(cmd)
         if cmd[1].endswith("publish_public_qc.py"):
-            return 0
+            if self.publish_rc is not None:
+                return self.publish_rc
+            return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         a = dict(zip(cmd[2::1], cmd[3::1]))
         loop_id, prefix, lane = a["--loop-id"], a["--tag-prefix"], a["--lane"]
         tag = f"{prefix}-b001-0515086-20261208-v1"
@@ -55,16 +78,7 @@ class FakeLoop:
             fh.write(json.dumps({"event": "RESULT", "batch": 1, "verdict": "PASS"}) + "\n")
             fh.write(json.dumps({"event": "STOP", "reason": "QUEUE_EXHAUSTED_OR_SMALL_BATCH", "batch": 2}) + "\n")
         for i, (name, status) in enumerate(self.outcome.get(lane, [])):
-            unit = self.root / "results" / tag / ACC / "_run_outputs/ready/units" / f"u{i}"
-            (unit / "qc").mkdir(parents=True)
-            d = {"accession": ACC, "source_member": name, "status": status}
-            if status == "success":
-                body = json.dumps({"mzQC": {"version": "1.0.0", "run": name}}).encode()
-                (unit / "qc" / f"{name}.mzQC").write_bytes(body)
-                d.update(mzqc_file=f"{name}.mzQC", mzqc_sha256=hashlib.sha256(body).hexdigest())
-            else:
-                d.update(failure_stage="analysis", error_type="ReaderError")
-            (unit / "result.json").write_text(json.dumps(d))
+            write_receipt(self.root, tag, name, status, unit=f"u{i}")
         return 0
 
 
@@ -80,6 +94,9 @@ class TriggerTests(unittest.TestCase):
         self.base = Path(tmp.name)
         self.root = self.base / "root"
         (self.root / "results").mkdir(parents=True)
+        self.dest = self.base / "pride_qc"          # the production folder
+        self.dest.mkdir()
+        (self.dest / "manifest.json").write_text('{"projects": 10555}\n')
         self.cfg_path = self.base / "trigger.env"
         self.cfg_path.write_text(
             "# test config\n"
@@ -88,13 +105,14 @@ class TriggerTests(unittest.TestCase):
             f"export PRIDEQC_SIF='{self.base / 'x.sif'}'\n"
             "PRIDEQC_SIF_SHA256=abc\n"
             f"PRIDEQC_TRIGGER_DIR={self.base / 'trigger'}\n"
+            f"PRIDEQC_PUBLIC_QC_DEST={self.dest}\n"
             "PRIDEQC_CONCURRENT_WITH=prideqc-prod-retry-raw, prideqc-prod-chain\n"
             'PRIDEQC_LOOP_ARGS="--max-file-gb 14 --min-success 0.5"\n')
         self.cfg = T.read_config(self.cfg_path, env={})
         self.clock = Clock()
 
-    def trigger(self, outcome=None, fetch=None, **cfg):
-        loop = FakeLoop(self.root, outcome or {})
+    def trigger(self, outcome=None, fetch=None, publish_rc=None, **cfg):
+        loop = FakeLoop(self.root, outcome or {}, publish_rc)
         return T.Trigger(dict(self.cfg, **cfg), runner=loop, fetch=fetch, clock=self.clock), loop
 
     # ---------------------------------------------------------------- config
@@ -115,19 +133,26 @@ class TriggerTests(unittest.TestCase):
             T.read_config(bad, env={})
 
     # ---------------------------------------------------------------- full runs
-    def test_request_file_list_runs_loop_and_finds_mzqc_under_root_results(self):
+    def test_request_runs_loop_stages_results_and_publishes_to_production(self):
         tr, loop = self.trigger({"QUEUE_NATIVE_RAW": [("a.raw", "success"), ("b.raw", "failed")]})
         tr.submit(ACC, trigger="publication", files=files("a.raw", "b.raw", "notes.txt", "c.wiff"))
         [result] = tr.run()
         self.assertEqual(result["status"], "PARTIAL")
-        self.assertEqual((result["qc_inputs"], result["qc_success"]), (2, 1))
+        self.assertEqual((result["qc_inputs"], result["qc_success"], result["published"]), (2, 1, 1))
         self.assertEqual(result["file_list_source"], "request")
         self.assertEqual(result["spectrum_files_not_read"], 1)   # c.wiff: no reader
+        # the final mzQC is in the production folder, in the full-publish layout
         [mzqc] = result["mzqc"]
-        self.assertTrue(Path(mzqc).is_file())
-        self.assertTrue(Path(mzqc).is_relative_to(self.root / "results"))
-        self.assertTrue(Path(mzqc).relative_to(self.root / "results").parts[0].startswith(
-            f"prideqc-prod-pub-{ACC.lower()}-20261208t100000z-raw"))
+        self.assertEqual(Path(mzqc), self.dest / ACC / "a.raw.mzQC")
+        self.assertTrue((self.dest / ACC / "a.raw.obo").is_file())
+        doc = json.loads((self.dest / ACC / "project.json").read_text())
+        self.assertEqual([r["sourceFile"] for r in doc["runs"]], ["a.raw"])
+        self.assertEqual([r["sourceFile"] for r in doc["failedRuns"]], ["b.raw"])
+        self.assertTrue(doc["runs"][0]["runTag"].startswith(f"prideqc-prod-pub-{ACC.lower()}-20261208t100000z-raw"))
+        self.assertEqual((self.dest / "manifest.json").read_text(), '{"projects": 10555}\n')   # archive-wide: untouched
+        self.assertIn(ACC, (self.dest / "stats/projects.ndjson").read_text())
+        # staging copy stays under PRIDEQC_ROOT/results
+        self.assertEqual(len(list((self.root / "results").rglob("a.raw.mzQC"))), 1)
         cmd = loop.calls[0]
         self.assertIn("production_loop.py", cmd[1])
         for flag, value in (("--only-accession", ACC), ("--lane", "QUEUE_NATIVE_RAW"), ("--min-files", "1"),
@@ -136,6 +161,9 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual([cmd[i + 1] for i, c in enumerate(cmd) if c == "--concurrent-with"],
                          ["prideqc-prod-retry-raw", "prideqc-prod-chain"])
         self.assertEqual(cmd[-4:], ["--max-file-gb", "14", "--min-success", "0.5"])   # config wins (last)
+        publish = loop.calls[1]
+        self.assertEqual(Path(publish[1]), T.HERE / "publish_public_qc.py")   # the trigger checkout, not PRIDEQC_SOURCE
+        self.assertIn("--project-only", publish)
         state = json.loads((tr.path("state", f"{ACC}.json")).read_text())
         self.assertEqual(state["status"], "PARTIAL")
         self.assertNotIn("files", state)
@@ -143,20 +171,35 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual({f["file_name"]: f["status"] for f in run["files"]}, {"a.raw": "success", "b.raw": "failed"})
         self.assertFalse(tr.path("incoming", f"{ACC}.json").exists())
 
-    def test_complete_with_both_lanes_and_publish(self):
-        dest = self.base / "public"
+    def test_complete_with_both_lanes(self):
         tr, loop = self.trigger({"QUEUE_NATIVE_RAW": [("a.raw", "success")],
-                                 "QUEUE_MZML_NO_VENDOR": [("other.mzML", "success")]},
-                                PRIDEQC_PUBLIC_QC_DEST=str(dest))
+                                 "QUEUE_MZML_NO_VENDOR": [("other.mzML", "success")]})
         tr.submit(ACC, files=files("a.raw", "a.mzML", "other.mzML"))   # a.mzML: the .raw is read instead
         [result] = tr.run()
         self.assertEqual(result["status"], "COMPLETE")
         self.assertEqual([c[c.index("--lane") + 1] for c in loop.calls[:2]], ["QUEUE_NATIVE_RAW", "QUEUE_MZML_NO_VENDOR"])
-        publish = loop.calls[2]
-        self.assertTrue(publish[1].endswith("publish_public_qc.py"))
-        self.assertEqual(publish[publish.index("--accession") + 1], ACC)
-        self.assertEqual(publish[publish.index("--results-root") + 1], str(self.root / "results"))
-        self.assertEqual(result["publish"], {"dest": str(dest), "rc": 0})
+        self.assertEqual(sorted(Path(m).name for m in result["mzqc"]), ["a.raw.mzQC", "other.mzML.mzQC"])
+        self.assertEqual(result["publish"], {"dest": str(self.dest), "rc": 0})
+
+    def test_failed_publish_is_retried_without_new_qc(self):
+        tr, loop = self.trigger({"QUEUE_NATIVE_RAW": [("a.raw", "success")]}, publish_rc=1)
+        tr.submit(ACC, files=files("a.raw"))
+        [first] = tr.run()
+        self.assertEqual((first["status"], first["reason"]), ("DEFERRED", "PUBLISH_FAILED"))
+        self.assertTrue(tr.path("incoming", f"{ACC}.json").exists())
+        self.clock.t = T0 + dt.timedelta(hours=7)
+        loop.publish_rc, loop.outcome = None, {}     # the loop finds nothing new; publish works now
+        [second] = tr.run()
+        self.assertEqual(second["status"], "COMPLETE")
+        self.assertTrue((self.dest / ACC / "a.raw.mzQC").is_file())
+
+    def test_no_writable_production_folder_takes_no_request(self):
+        tr, loop = self.trigger(PRIDEQC_PUBLIC_QC_DEST=str(self.base / "not-mounted"))
+        tr.submit(ACC, files=files("a.raw"))
+        with self.assertRaisesRegex(ValueError, "not a writable folder"):
+            tr.run()
+        self.assertTrue(tr.path("incoming", f"{ACC}.json").exists())
+        self.assertEqual(loop.calls, [])
 
     def test_no_qc_inputs_runs_nothing(self):
         tr, loop = self.trigger()
@@ -174,15 +217,12 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(tr.receipts(ACC)["a.raw"]["status"], "mzqc_missing_or_changed")
 
     def test_earlier_backfill_success_counts(self):
-        unit = self.root / "results/prideqc-prod-retry-raw-b100-x/" / ACC / "_run_outputs/ready/units/u0"
-        (unit / "qc").mkdir(parents=True)
-        (unit / "qc/a.raw.mzQC").write_text("{}")
-        (unit / "result.json").write_text(json.dumps({"accession": ACC, "source_member": "a.raw",
-                                                      "status": "success", "mzqc_file": "a.raw.mzQC"}))
+        write_receipt(self.root, "prideqc-prod-retry-raw-b100-x", "a.raw", "success")
         tr, _ = self.trigger({"QUEUE_NATIVE_RAW": [("a.raw", "failed")]})
         tr.submit(ACC, files=files("a.raw"))
         [result] = tr.run()
         self.assertEqual(result["status"], "COMPLETE")
+        self.assertTrue((self.dest / ACC / "a.raw.mzQC").is_file())
 
     # ---------------------------------------------------------------- retries and bad input
     def test_unverified_api_list_is_deferred_then_failed(self):

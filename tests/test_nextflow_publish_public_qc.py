@@ -158,6 +158,39 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PUB.publish([self.root], self.dest / "absent", workers=1)
 
+    def test_project_only_keeps_archive_files_and_other_projects(self):
+        self._run("prideqc-prod-raw-b001-x", "PXD000001", "a.raw", task=1)
+        self._run("prideqc-prod-raw-b001-x", "PXD000002", "x.raw", task=2)
+        full = self._publish()
+        manifest = (self.dest / "manifest.json").read_bytes()
+        stats = (self.dest / "stats/archive-stats.json").read_bytes()
+        # a new dataset is published and QC'd by the trigger, and PXD000001 gets one more run
+        self._run("prideqc-prod-pub-pxd000003-x-raw-b001-x", "PXD000003", "n.raw", task=1)
+        self._run("prideqc-prod-pub-pxd000001-x-raw-b001-x", "PXD000001", "b.raw", task=1)
+        report = self._publish(accessions={"PXD000003", "PXD000001"}, project_only=True)
+        self.assertEqual((report["mode"], report["published"]), ("project_only", ["PXD000001", "PXD000003"]))
+        self.assertEqual(report["receipts"], 3)   # only the receipts of the two projects were read
+        self.assertEqual((self.dest / "manifest.json").read_bytes(), manifest)
+        self.assertEqual((self.dest / "stats/archive-stats.json").read_bytes(), stats)
+        self.assertTrue((self.dest / "PXD000003/n.raw.mzQC").is_file())
+        self.assertEqual(json.loads((self.dest / "PXD000001/project.json").read_text())["summary"]["qcRuns"], 2)
+        rows = [json.loads(line) for line in (self.dest / "stats/projects.ndjson").read_text().splitlines()]
+        self.assertEqual([r["projectAccession"] for r in rows], ["PXD000001", "PXD000002", "PXD000003"])
+        self.assertEqual([r["qcRuns"] for r in rows], [2, 1, 1])
+        self.assertEqual(full["projects"], 2)
+
+    def test_accession_without_project_only_is_refused(self):
+        self._run("prideqc-prod-raw-b001-x", "PXD000001", "a.raw", task=1)
+        with self.assertRaisesRegex(ValueError, "project-only"):
+            self._publish(accessions={"PXD000001"})
+        with self.assertRaisesRegex(ValueError, "needs --accession"):
+            self._publish(project_only=True)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertEqual(PUB.main(["--results-root", str(self.root), "--dest", str(self.dest),
+                                   "--accession", "pxd000001", "--project-only", "--workers", "1"]), 0)
+        self.assertTrue((self.dest / "PXD000001/a.raw.mzQC").is_file())
+        self.assertFalse((self.dest / "manifest.json").exists())
+
     def test_compact_value(self):
         self.assertEqual(PUB.compact_value(3), 3)
         self.assertEqual(PUB.compact_value([1, 2.5]), [1, 2.5])

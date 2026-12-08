@@ -17,12 +17,19 @@ of a file. An mzQC that is already in the destination with the same SHA-256 (fro
 previous project.json) is not written again. Nothing is deleted.
 
 --dry-run reads and checks everything but writes nothing.
+--accession PXD --project-only (one or more projects, e.g. the on-publication trigger):
+    writes only <dest>/PXD/ and replaces the lines of these projects in stats/projects.ndjson.
+    manifest.json, stats/archive-stats.json and README.md are not changed (they are
+    archive-wide; the next full publish updates them). --accession without --project-only
+    is refused, because it would replace the archive-wide files with a subset.
 Python 3.9 compatible (Codon host python3).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -219,10 +226,27 @@ def publish_project(job: tuple) -> dict:
             "bytes": nbytes, "failed": len(failed_runs)}
 
 
+def _receipts(roots: list, accessions: set) -> list:
+    """(root, receipt) pairs; with accessions, only the receipts of these projects are listed."""
+    if not accessions:
+        return IDX.receipts(roots)
+    return [(Path(root), receipt) for root in roots for a in sorted(accessions)
+            for receipt in sorted(Path(root).glob(f"*/{a}/_run_outputs/ready/units/*/result.json"))]
+
+
+@contextlib.contextmanager
+def _stats_lock(dest: Path):
+    """One writer of stats/ at a time (a full publish and a project-only publish)."""
+    (dest / "stats").mkdir(exist_ok=True)
+    with (dest / "stats" / ".lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def plan(roots: list, workers: int, tag_regex: str, accessions: set) -> tuple:
     """Check all receipts and choose the canonical run of each project file."""
     pattern = re.compile(tag_regex)
-    items = [(str(root), str(receipt)) for root, receipt in IDX.receipts(roots)
+    items = [(str(root), str(receipt)) for root, receipt in _receipts(roots, accessions)
              if pattern.search(receipt.parents[5].name)
              and (not accessions or receipt.parents[4].name in accessions)]
     with Pool(workers) as pool:
@@ -240,10 +264,15 @@ def plan(roots: list, workers: int, tag_regex: str, accessions: set) -> tuple:
 
 
 def publish(roots: list, dest: Path, workers: int = 8, tag_regex: str = DEFAULT_TAGS,
-            accessions: set | None = None, dry_run: bool = False) -> dict:
+            accessions: set | None = None, dry_run: bool = False, project_only: bool = False) -> dict:
     dest = Path(dest)
     if not dry_run and not dest.is_dir():
         raise ValueError(f"Destination folder does not exist: {dest}")
+    if project_only and not accessions:
+        raise ValueError("--project-only needs --accession")
+    if accessions and not project_only and not dry_run:
+        raise ValueError("--accession without --project-only would replace the archive-wide manifest.json "
+                         "and stats with a subset; use --project-only")
     generated = _now()
     projects, roles, receipts = plan(roots, workers, tag_regex, accessions or set())
     with_qc = sorted(a for a, (canonical, _) in projects.items() if canonical)
@@ -260,6 +289,9 @@ def publish(roots: list, dest: Path, workers: int = 8, tag_regex: str = DEFAULT_
             written += result["written"]
             nbytes += result["bytes"]
             failed_files += result["failed"]
+    if project_only:
+        return _publish_projects_only(dest, summaries, projects, with_qc, receipts, roles, tag_regex,
+                                      generated, written, nbytes, failed_files, dry_run)
     stats = acc.finish()
     stats_doc = {"id": "prideqc-archive-stats-" + generated.replace("-", "").replace(":", ""),
                  "generatedAt": generated, "source": "pride_qc", "scientificApproval": False, **stats}
@@ -272,14 +304,42 @@ def publish(roots: list, dest: Path, workers: int = 8, tag_regex: str = DEFAULT_
                 "tagRegex": tag_regex,
                 "mzqcFilesWritten": written, "bytesWritten": nbytes, "dryRun": dry_run}
     if not dry_run:
-        (dest / "stats").mkdir(exist_ok=True)
-        _write(dest / "stats" / "archive-stats.json",
-               json.dumps(stats_doc, allow_nan=False, separators=(",", ":")).encode())
-        _write(dest / "stats" / "projects.ndjson",
-               "".join(json.dumps(s, allow_nan=False, separators=(",", ":")) + "\n" for s in summaries).encode())
-        _write(dest / "README.md", README.encode())
-        _write(dest / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+        with _stats_lock(dest):
+            _write(dest / "stats" / "archive-stats.json",
+                   json.dumps(stats_doc, allow_nan=False, separators=(",", ":")).encode())
+            _write(dest / "stats" / "projects.ndjson",
+                   "".join(json.dumps(s, allow_nan=False, separators=(",", ":")) + "\n" for s in summaries).encode())
+            _write(dest / "README.md", README.encode())
+            _write(dest / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     return manifest
+
+
+def _publish_projects_only(dest: Path, summaries: list, projects: dict, with_qc: list, receipts: int,
+                           roles: dict, tag_regex: str, generated: str, written: int, nbytes: int,
+                           failed_files: int, dry_run: bool) -> dict:
+    """Replace the lines of the published projects in stats/projects.ndjson; keep all other lines
+    and the archive-wide files. Returns a report (not written as manifest.json)."""
+    if not dry_run:
+        with _stats_lock(dest):
+            target = dest / "stats" / "projects.ndjson"
+            done = {s["projectAccession"] for s in summaries}
+            lines = {}
+            if target.is_file():
+                for line in target.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        row = json.loads(line)
+                        lines[row.get("projectAccession") or row.get("id")] = line
+            for key in done:
+                lines.pop(key, None)
+            for s in summaries:
+                lines[s["projectAccession"]] = json.dumps(s, allow_nan=False, separators=(",", ":"))
+            _write(target, "".join(lines[k] + "\n" for k in sorted(lines)).encode())
+    return {"schemaVersion": SCHEMA_VERSION, "generatedAt": generated, "mode": "project_only",
+            "projects": len(summaries), "published": with_qc,
+            "runs": sum(s["qcRuns"] for s in summaries), "failedFilesWithoutQc": failed_files,
+            "projectsWithoutQc": sorted(set(projects) - set(with_qc)), "receipts": receipts,
+            "roles": dict(sorted((str(k), v) for k, v in roles.items())), "tagRegex": tag_regex,
+            "mzqcFilesWritten": written, "bytesWritten": nbytes, "dryRun": dry_run}
 
 
 def main(argv: list | None = None) -> int:
@@ -291,10 +351,12 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--tag-regex", default=DEFAULT_TAGS, help=f"run tags to read (default {DEFAULT_TAGS})")
     ap.add_argument("--accession", action="append", default=[], help="only these projects (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, write nothing")
+    ap.add_argument("--project-only", action="store_true",
+                    help="with --accession: write only these project folders and their projects.ndjson lines")
     args = ap.parse_args(argv)
     try:
         manifest = publish(args.results_root, args.dest, args.workers, args.tag_regex,
-                           set(args.accession), args.dry_run)
+                           {a.upper() for a in args.accession}, args.dry_run, args.project_only)
     except (ValueError, OSError) as err:
         print(json.dumps({"event": "BLOCKED", "reason": f"{type(err).__name__}: {err}"}), file=sys.stderr)
         return 2

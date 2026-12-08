@@ -2,10 +2,17 @@
 """Run prideQC for a PRIDE dataset when it is published (on-publication trigger).
 
 The PRIDE publication pipeline (pride-archive-pipelines, TriggerPrideQcTasklet) writes one
-request file per dataset. This runner takes the requests and runs the normal production loop
-for that one accession, so its QC results go to the same NFS results tree as the backfill:
+request file per dataset. This runner takes the requests, runs the normal production loop for
+that one accession (staging results under PRIDEQC_ROOT, like the backfill batches), and then
+publishes the project to the production QC folder with publish_public_qc.py --project-only:
 
-    <PRIDEQC_ROOT>/results/<tag>/<PXD>/_run_outputs/ready/units/<unit>/qc/<file>.mzQC
+    staging     <PRIDEQC_ROOT>/results/<tag>/<PXD>/_run_outputs/ready/units/<unit>/qc/<file>.mzQC
+    production  <PRIDEQC_PUBLIC_QC_DEST>/<PXD>/<file>.mzQC, <file>.obo, project.json
+                (and the line of the project in <dest>/stats/projects.ndjson; the archive-wide
+                manifest.json and stats/archive-stats.json are left to the full publish)
+
+The production folder must be writable where the runner runs (on Codon only the datamover
+nodes mount it); `run` refuses to take requests otherwise.
 
 Trigger directory (PRIDEQC_TRIGGER_DIR):
     incoming/<PXD>.json   requests; a newer request for the same PXD replaces an older one
@@ -22,11 +29,11 @@ With "files", the file list is the PRIDE database list at publication time. With
 (a manual request), the list comes from the public PRIDE API and must be verified.
 
 Status of an accession (state/<PXD>.json "status"):
-    COMPLETE       every QC input (queue file) has a success receipt and its mzQC is on disk
-    PARTIAL        some QC inputs have a verified mzQC, some do not
-    FAILED         no QC input has a verified mzQC, or a step failed
+    COMPLETE       every QC input (queue file) has its mzQC in the production folder (SHA-256 checked)
+    PARTIAL        some QC inputs have a published mzQC, some have no QC (failures are listed)
+    FAILED         no QC input has QC, or a step failed
     NO_QC_INPUTS   the dataset has no file that prideQC reads (e.g. only WIFF or results)
-    DEFERRED       the API file list was not verified yet; the request is retried later
+    DEFERRED       retried later: the API file list was not verified yet, or the publish failed
 
 Commands:
     run                  process the due requests, then exit (use from Slurm or scrontab)
@@ -61,14 +68,14 @@ ACCESSION = re.compile(r"PXD\d{6,}\Z")
 SAFE_TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,40}\Z")
 SCHEMA_VERSION = 1
 LANES = {"QUEUE_NATIVE_RAW": "raw", "QUEUE_MZML_NO_VENDOR": "mzml"}
-REQUIRED = ("PRIDEQC_ROOT", "PRIDEQC_SOURCE", "PRIDEQC_SIF", "PRIDEQC_SIF_SHA256", "PRIDEQC_TRIGGER_DIR")
+REQUIRED = ("PRIDEQC_ROOT", "PRIDEQC_SOURCE", "PRIDEQC_SIF", "PRIDEQC_SIF_SHA256", "PRIDEQC_TRIGGER_DIR",
+            "PRIDEQC_PUBLIC_QC_DEST")
 DEFAULTS = {
     "PRIDEQC_TAG_PREFIX": "prideqc-prod-pub",   # must start with prideqc-prod (publish/index filters)
     "PRIDEQC_BATCHES": "4",                     # 1 batch + up to 3 retries of download failures
     "PRIDEQC_WAIT_ACTIVE_HOURS": "24",
     "PRIDEQC_CONCURRENT_WITH": "",              # comma list of tag prefixes that may run at the same time
     "PRIDEQC_LOOP_ARGS": "",                    # extra production_loop.py arguments (override defaults)
-    "PRIDEQC_PUBLIC_QC_DEST": "",               # empty: do not run publish_public_qc.py
     "PRIDEQC_MAX_ATTEMPTS": "5",
     "PRIDEQC_RETRY_HOURS": "6",
     "PRIDEQC_PYTHON": sys.executable or "python3",
@@ -393,17 +400,46 @@ class Trigger:
             b = best.get(r["file_name"].casefold(), {"status": "no_receipt"})
             files.append(dict(b, file_name=r["file_name"], lane=r["decision"]))
         ok = [f for f in files if f["status"] == "success"]
-        status = "COMPLETE" if len(ok) == len(files) else "PARTIAL" if ok else "FAILED"
+        result: dict[str, Any] = dict(loops=loops, qc_inputs=len(files), qc_success=len(ok), **info)
+        if not ok:
+            return self.finish(accession, run_dir, status="FAILED", reason="NO_QC_SUCCESS", files=files, **result)
 
-        publish = None
+        # Production folder: <dest>/<PXD>/<file>.mzQC, .obo and project.json, the same layout as the
+        # full publish. --project-only never rewrites the archive-wide manifest.json and stats.
         dest = self.cfg["PRIDEQC_PUBLIC_QC_DEST"]
-        if dest and ok:
-            cmd = [self.cfg["PRIDEQC_PYTHON"], str(self.source / "nextflow/bin/publish_public_qc.py"),
-                   "--results-root", str(self.root / "results"), "--dest", dest, "--accession", accession]
-            publish = {"dest": dest, "rc": self.runner(cmd, run_dir / "publish.log")}
-        return self.finish(accession, run_dir, status=status, loops=loops, publish=publish,
-                           qc_inputs=len(files), qc_success=len(ok),
-                           mzqc=[f["mzqc"] for f in ok], files=files, **info)
+        cmd = [self.cfg["PRIDEQC_PYTHON"], str(HERE / "publish_public_qc.py"),
+               "--results-root", str(self.root / "results"), "--dest", dest,
+               "--accession", accession, "--project-only", "--workers", "4"]
+        rc = self.runner(cmd, run_dir / "publish.log")
+        published = self.published(accession)
+        for f in files:
+            f["published_mzqc"] = published.get(f["file_name"].casefold())
+        done = [f for f in files if f["published_mzqc"]]
+        result.update(publish={"dest": dest, "rc": rc}, published=len(done),
+                      mzqc=[f["published_mzqc"] for f in done])
+        if rc != 0 or len(done) < len(ok):
+            # QC is done (receipts); the retry only publishes again (the loop finds nothing to run)
+            return self.retry_or_fail(accession, run_dir, req, attempts, "PUBLISH_FAILED", files=files, **result)
+        status = "COMPLETE" if len(done) == len(files) else "PARTIAL"
+        return self.finish(accession, run_dir, status=status, files=files, **result)
+
+    def published(self, accession: str) -> dict[str, str]:
+        """File name (casefold) -> production mzQC path, for each run of <dest>/<PXD>/project.json
+        whose mzQC is on disk with the SHA-256 of project.json."""
+        target = Path(self.cfg["PRIDEQC_PUBLIC_QC_DEST"]) / accession
+        try:
+            doc = json.loads((target / "project.json").read_text(encoding="utf-8"))
+            runs = doc["runs"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+        out = {}
+        for r in runs:
+            if not isinstance(r, dict) or not r.get("mzqc") or not r.get("sourceFile"):
+                continue
+            path = target / Path(str(r["mzqc"])).name
+            if path.is_file() and sha256(path) == r.get("mzqcSha256"):
+                out[str(r["sourceFile"]).casefold()] = str(path)
+        return out
 
     def retry_or_fail(self, accession: str, run_dir: Path, req: dict, attempts: int, reason: str,
                       **info: Any) -> dict:
@@ -426,6 +462,10 @@ class Trigger:
 
     # ------------------------------------------------------------ run
     def run(self, max_requests: int = 0) -> list[dict]:
+        dest = Path(self.cfg["PRIDEQC_PUBLIC_QC_DEST"])
+        if not dest.is_dir() or not os.access(dest, os.W_OK | os.X_OK):
+            # e.g. the job runs on a node without the production mount: take no request
+            raise ValueError(f"PRIDEQC_PUBLIC_QC_DEST is not a writable folder on this host: {dest}")
         self.dir.mkdir(parents=True, exist_ok=True)
         with self.path("run.lock").open("w") as lock:
             try:

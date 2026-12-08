@@ -10,8 +10,9 @@ flowchart LR
   C -->|sbatch, one pending job at most| D[publication_trigger.sbatch]
   D --> E[publication_trigger.py run]
   E -->|pride_inventory decisions on the DB file list| F[production_loop.py --only-accession PXD]
-  F --> G["PRIDEQC_ROOT/results/tag/PXD/.../qc/*.mzQC"]
-  E -->|optional| H[publish_public_qc.py --accession PXD]
+  F --> G["staging: PRIDEQC_ROOT/results/tag/PXD/.../qc/*.mzQC"]
+  G --> H[publish_public_qc.py --accession PXD --project-only]
+  H --> I["production: PRIDEQC_PUBLIC_QC_DEST/PXD/*.mzQC, *.obo, project.json"]
 ```
 
 ## Pieces
@@ -52,15 +53,31 @@ reads the public API and defers the request until the API list matches the file 
    export, index and publish tools read it like a backfill tag.
 4. Reads every receipt of the accession under `<PRIDEQC_ROOT>/results/*/<PXD>/` (earlier backfill
    tags count) and verifies the mzQC SHA-256 of each success.
-5. Optionally runs `publish_public_qc.py --accession <PXD>` into `PRIDEQC_PUBLIC_QC_DEST`.
-6. Writes `runs/.../result.json` (per-file outcome, mzQC paths) and `state/<PXD>.json`.
+5. Publishes the project to the production QC folder with
+   `publish_public_qc.py --accession <PXD> --project-only` (from the trigger checkout), then checks
+   that every QC'd file has its mzQC there with the SHA-256 of `project.json`. A failed publish is
+   retried later; QC is not run again.
+6. Writes `runs/.../result.json` (per-file outcome, production mzQC paths) and `state/<PXD>.json`.
 
-The mzQC files stay in the NFS results tree with all the other staged prideQC results:
-`<PRIDEQC_ROOT>/results/<tag>/<PXD>/_run_outputs/ready/units/<unit>/qc/<file>.mzQC`.
+Two locations, configured separately:
+
+| | Path | Written by |
+|---|---|---|
+| Staging (batch area) | `<PRIDEQC_ROOT>/results/<tag>/<PXD>/_run_outputs/ready/units/<unit>/qc/<file>.mzQC` | Nextflow |
+| Production | `<PRIDEQC_PUBLIC_QC_DEST>/<PXD>/<file>.mzQC`, `<file>.obo`, `project.json` | `publish_public_qc.py` |
+
+`--project-only` writes the project folder and replaces the project's line in
+`stats/projects.ndjson`. It never rewrites the archive-wide `manifest.json` or
+`stats/archive-stats.json`; the next full publish updates them. `--accession` without
+`--project-only` is now refused, because it replaced those archive-wide files with a one-project
+subset. On Codon the production folder is mounted only on the datamover nodes, so the trigger
+job must run there (`PRIDEQC_TRIGGER_SBATCH_ARGS`); `run` refuses to take requests when the folder
+is not writable.
 
 ## Deployment (manual, reviewed)
 
-1. Put a filled-in copy of `publication_trigger.env.example` outside the repository.
+1. Put a filled-in copy of `publication_trigger.env.example` outside the repository
+   (`PRIDEQC_ROOT` = batch/staging area, `PRIDEQC_PUBLIC_QC_DEST` = production QC folder).
 2. Backfill chain: add `--concurrent-with prideqc-prod-pub` to
    `<root>/work/chains/<chain>/loop-extra-args` (read at the next chain job), and set
    `PRIDEQC_CONCURRENT_WITH` to the backfill tag prefix in the trigger config. Without this,
