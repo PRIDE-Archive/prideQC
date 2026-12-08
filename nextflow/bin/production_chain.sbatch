@@ -19,10 +19,19 @@
 #
 # Stop the chain after the current batch: touch <root>/work/chains/<CHAIN_ID>/STOP
 #   (the job passes STOP to the running loop, and does not submit a next job).
+# Extra loop arguments without a resubmit: <root>/work/chains/<CHAIN_ID>/loop-extra-args
+#   (whitespace separated, # comments; read at the start of each job), e.g.
+#   --concurrent-with prideqc-prod-pub   (do not stop for an on-publication trigger run)
+# Job environment (optional, pass with --export): PRIDEQC_JDK, PRIDEQC_NXF_BIN_DIR,
+#   PRIDEQC_SLURM_BIN_DIR, NXF_VER. Unset: the submitting environment is used as it is.
 # No set -e: the job must reach the resubmit decision. Exit code: the loop exit code.
-JDK=${PRIDEQC_JDK:-/hps/software/users/juan/pride/java/corretto-17.0.6}
-export JAVA_HOME=$JDK JAVA_CMD=$JDK/bin/java NXF_JAVA_HOME=$JDK NXF_VER=${NXF_VER:-26.10.2}
-export PATH="$JDK/bin:${PRIDEQC_NXF_BIN_DIR:-$HOME/.local/bin}:/ebi/slurm/codon/scripts/user:/ebi/slurm/codon/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+if [ -n "${PRIDEQC_JDK:-}" ]; then
+    export JAVA_HOME=$PRIDEQC_JDK JAVA_CMD=$PRIDEQC_JDK/bin/java NXF_JAVA_HOME=$PRIDEQC_JDK
+    PATH="$PRIDEQC_JDK/bin:$PATH"
+fi
+[ -n "${PRIDEQC_NXF_BIN_DIR:-}" ] && PATH="$PRIDEQC_NXF_BIN_DIR:$PATH"
+[ -n "${PRIDEQC_SLURM_BIN_DIR:-}" ] && PATH="$PRIDEQC_SLURM_BIN_DIR:$PATH"
+export PATH
 umask 027
 
 : "${CHAIN_BATCHES:=20}" "${CHAIN_JOB_INDEX:=1}" "${CHAIN_MAX_JOBS:=20}"
@@ -58,14 +67,19 @@ if [ -e "$chain_dir/STOP" ]; then
 fi
 event JOB_START job="${SLURM_JOB_ID:-none}" index="$CHAIN_JOB_INDEX" loop_id="$loop_id" \
     first_batch="$CHAIN_FIRST_BATCH" batches="$CHAIN_BATCHES"
+extra=()
+if [ -f "$chain_dir/loop-extra-args" ]; then
+    read -r -a extra < <(sed 's/#.*//' "$chain_dir/loop-extra-args" | tr '\n' ' ')
+    event EXTRA_ARGS args="${extra[*]}"
+fi
 
 # Pass a chain STOP to the running loop: the loop checks its own STOP file before each batch.
 mkdir -p "$loop_dir"
-( while sleep 60; do [ -e "$chain_dir/STOP" ] && { touch "$loop_dir/STOP"; exit 0; }; done ) &
+( while sleep 60; do [ -e "$chain_dir/STOP" ] && { touch "$loop_dir/STOP"; exit 0; }; done ) >/dev/null 2>&1 &
 watcher=$!
 
 python3 "$PRIDEQC_SOURCE/nextflow/bin/production_loop.py" --root "$CHAIN_ROOT" --loop-id "$loop_id" \
-    --first-batch "$CHAIN_FIRST_BATCH" --batches "$CHAIN_BATCHES" "$@"
+    --first-batch "$CHAIN_FIRST_BATCH" --batches "$CHAIN_BATCHES" "$@" "${extra[@]}"
 rc=$?
 kill "$watcher" 2>/dev/null
 
