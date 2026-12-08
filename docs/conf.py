@@ -6,7 +6,7 @@ from datetime import datetime
 project = "prideQC"
 author = "PRIDE Team and contributors"
 copyright = f"{datetime.now().year}, PRIDE Team and contributors"
-release = "0.3.0"
+release = "0.4.0"
 
 extensions = [
     "myst_parser",

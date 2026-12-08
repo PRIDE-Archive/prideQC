@@ -34,7 +34,7 @@ dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "jsonschema>=4.23,<5"]
 
 [tool.hatch.version]
 source = "vcs"
-fallback-version = "0.3.0.dev0"
+fallback-version = "0.4.0.dev0"
 tag-pattern = "^v(?P<version>.+)$"
 
 [tool.hatch.version.raw-options]
