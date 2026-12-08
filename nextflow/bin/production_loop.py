@@ -66,10 +66,13 @@ def now() -> str:
 
 
 # ---------------------------------------------------------------- receipts
-def scan_tag(tag_dir: Path) -> list[dict]:
-    """One compact row per receipt of one run tag. Never raises on a bad receipt."""
+def scan_tag(tag_dir: Path, accessions: set[str] | None = None) -> list[dict]:
+    """One compact row per receipt of one run tag (with accessions: only these projects).
+    Never raises on a bad receipt."""
     rows = []
-    for receipt in sorted(tag_dir.glob("*/_run_outputs/ready/units/*/result.json")):
+    patterns = [f"{a}/_run_outputs/ready/units/*/result.json" for a in sorted(accessions)] if accessions \
+        else ["*/_run_outputs/ready/units/*/result.json"]
+    for receipt in sorted(p for pattern in patterns for p in tag_dir.glob(pattern)):
         try:
             if receipt.is_symlink() or receipt.stat().st_size > 2_000_000:
                 continue
@@ -96,8 +99,13 @@ def tag_finished(root: Path, tag: str) -> bool:
     return (ctrl / "controller.exitcode").is_file() or not ctrl.is_dir()
 
 
-def scan_results(root: Path, cache: Path) -> list[dict]:
-    """Receipts of every run tag. A finished tag is scanned once and cached in `cache`."""
+def scan_results(root: Path, cache: Path, accessions: set[str] | None = None) -> list[dict]:
+    """Receipts of every run tag. A finished tag is scanned once and cached in `cache`.
+    With accessions (--only-accession), only these project folders are read and nothing is
+    cached: a partial scan must never be reused as the receipts of a whole tag."""
+    if accessions:
+        return [row for tag_dir in sorted(p for p in (root / "results").iterdir() if p.is_dir() and not p.is_symlink())
+                for row in scan_tag(tag_dir, accessions)]
     cache.mkdir(parents=True, exist_ok=True)
     rows: list[dict] = []
     for tag_dir in sorted(p for p in (root / "results").iterdir() if p.is_dir() and not p.is_symlink()):
@@ -385,7 +393,8 @@ class Loop:
             self.sleep(600)
 
     def cut(self, Q: Any, rows: list[dict]) -> tuple[list[dict], dict]:
-        receipts = scan_results(self.root, self.dir / "receipt-cache")
+        only = {a.upper() for a in self.a.only_accession}
+        receipts = scan_results(self.root, self.dir / "receipt-cache", only or None)
         skip, retry = classify(receipts)
         busy = in_flight_keys(self.root)
         skip |= busy
@@ -427,7 +436,8 @@ class Loop:
                                                   "exclude_accession")}
         for i in range(self.a.batches):
             n = self.a.first_batch + i
-            reason = self.guard() or (None if self.a.dry_run else self.wait_for_idle())
+            # guard again after a wait for another controller: a STOP may have come meanwhile
+            reason = self.guard() or (None if self.a.dry_run else self.wait_for_idle()) or self.guard()
             if reason:
                 self.log("STOP", reason=reason, batch=n)
                 return reason
