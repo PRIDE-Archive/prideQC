@@ -2,6 +2,25 @@
 
 All notable changes to prideQC are documented here.
 
+## [0.4.0] - 2026-12-08
+
+### Added
+
+- On-publication trigger (`publication_trigger.py`, `publication_trigger.sbatch`, `publication_trigger_submit.sh`): runs prideQC for one PXD from a request written by the PRIDE publication pipeline and publishes its QC to the production QC folder. Includes request state, retries with backoff, recovery of killed runs, scheduled wake-ups for deferred retries, and a `status` / `next-due` CLI.
+- `publish_public_qc.py --project-only`: publishes one or more projects and their `stats/projects.ndjson` lines without touching the archive-wide `manifest.json` and `stats/archive-stats.json`.
+- Self-chaining backfill (`production_chain.sbatch`): runs `production_loop.py` jobs back to back and resubmits only after `DONE` or `SLURM_TIME_LOW` with progress. The next job keeps this job's Slurm settings plus `sbatch-args`, reads `loop-extra-args`, and a chain `STOP` takes effect at the next batch boundary.
+- Configuration example `nextflow/conf/publication_trigger.env.example` and documentation in `docs/publication-trigger.md`.
+
+### Changed
+
+- `publish_public_qc.py --accession` without `--project-only` is refused (it replaced the archive-wide manifest and stats with a one-project subset).
+- Full and project-only publishes hold one lock from the receipt scan to the last stats write. Project-only publishing checks the hashes of public mzQC and OBO files before skipping a write, so damaged files are repaired.
+- `production_loop.py --only-accession` reads only that project's receipts and caches nothing; `STOP` is checked again after waiting for another controller.
+
+### Testing
+
+- Tests for the trigger, the chain wrapper and the submit script (stub Slurm), run on the Codon host Python 3.9 in CI.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
