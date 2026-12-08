@@ -100,6 +100,18 @@ def _result(
 
 
 class CohortRefinementTests(unittest.TestCase):
+    def test_path_accession_is_a_whole_token(self) -> None:
+        from prideqc.pipeline import _path_project_accession
+
+        # CI flake (v0.4.0 tag build): the temporary folder /tmp/tmp...pxd29... was read as PXD29
+        self.assertIsNone(_path_project_accession([Path("/tmp/tmpapxd29q_/results/task-1")]))
+        self.assertIsNone(_path_project_accession([Path("/data/xpxd041271/a.tsv")]))
+        self.assertEqual(
+            _path_project_accession([Path("/tmp/tmpapxd29q_/results/PXD041271/task-1")]), "PXD041271"
+        )
+        self.assertEqual(_path_project_accession([Path("/w/pxd000612.holdout10.sdrf.tsv")]), "PXD000612")
+        self.assertEqual(_path_project_accession([Path("/w/PXD000612_v2/x")]), "PXD000612")
+
     def test_cohort_tolerances_use_one_conservative_setting_per_group(self) -> None:
         results = [
             _result("a.raw", precursor=7.1, fragment=20.1),

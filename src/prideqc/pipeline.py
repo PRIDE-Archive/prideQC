@@ -256,10 +256,16 @@ def _analyze_file(task: tuple[Path, Path, WorkflowOptions]) -> FileOutcome:
         return FileOutcome(source, error=f"{type(exc).__name__}: {exc}")
 
 
+# A ProteomeXchange accession as its own token in a path (PXD + 6 digits), e.g. results/PXD041271/
+# or PXD000612.holdout10.sdrf.tsv. Not inside a longer word: a random temporary folder such as
+# /tmp/tmpapxd29q_ is not an accession.
+_PATH_ACCESSION = re.compile(r"(?<![A-Za-z0-9])PXD\d{6}(?!\d)", re.IGNORECASE)
+
+
 def _path_project_accession(paths: Iterable[Path]) -> str | None:
     accessions: set[str] = set()
     for path in paths:
-        accessions.update(match.upper() for match in re.findall(r"PXD\d+", str(path), re.I))
+        accessions.update(match.upper() for match in _PATH_ACCESSION.findall(str(path)))
     if len(accessions) > 1:
         raise ValueError(
             "Multiple ProteomeXchange accessions found in refinement paths: "
