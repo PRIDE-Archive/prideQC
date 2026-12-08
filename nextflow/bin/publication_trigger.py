@@ -136,7 +136,8 @@ def read_config(path: Path | None, env: dict[str, str] | None = None) -> dict[st
 
 # ---------------------------------------------------------------- small helpers
 def utc_now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    # Codon host python3 is 3.9: datetime.UTC (3.11+) does not exist there.
+    return dt.datetime.now(dt.timezone.utc)  # noqa: UP017
 
 
 def iso(t: dt.datetime) -> str:

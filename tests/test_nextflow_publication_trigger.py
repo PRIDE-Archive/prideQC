@@ -7,7 +7,6 @@ import fcntl
 import hashlib
 import importlib.util
 import json
-import os
 import subprocess
 import tempfile
 import unittest
@@ -26,7 +25,7 @@ def load(name, file):
 
 T = load("prideqc_nf_publication_trigger", "publication_trigger.py")
 ACC = "PXD099001"
-T0 = dt.datetime(2026, 12, 8, 10, 0, 0, tzinfo=dt.timezone.utc)
+T0 = dt.datetime(2026, 12, 8, 10, 0, 0, tzinfo=dt.timezone.utc)  # noqa: UP017
 
 
 class Clock:
@@ -68,7 +67,7 @@ class FakeLoop:
             if self.publish_rc is not None:
                 return self.publish_rc
             return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        a = dict(zip(cmd[2::1], cmd[3::1]))
+        a = {cmd[i]: cmd[i + 1] for i in range(2, len(cmd) - 1)}
         loop_id, prefix, lane = a["--loop-id"], a["--tag-prefix"], a["--lane"]
         tag = f"{prefix}-b001-0515086-20261208-v1"
         loop = self.root / "work/loops" / loop_id
